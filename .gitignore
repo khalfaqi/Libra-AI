@@ -1,0 +1,21 @@
+# Environment / API keys
+.env
+*.env
+
+# Python cache / virtual env
+__pycache__/
+*.pyc
+venv/
+
+# Logs
+*.log
+
+# Editor folders
+.vscode/
+.idea/
+
+# Data files
+data/
+*.pkl
+*.csv
+*.json
