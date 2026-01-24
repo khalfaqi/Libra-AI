@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     MONGO_URI: str  
     MONGO_DATABASE: str = "library"  
     MONGO_COLLECTION: str = "book_library"  
+    VECTOR_INDEX_NAME: str = "vector_index"
+    SEARCH_INDEX_NAME: str = "library_index"  #search index 
 
     # Embeddings
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"

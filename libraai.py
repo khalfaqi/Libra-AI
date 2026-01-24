@@ -1,208 +1,215 @@
-import requests
+import logging
+import base64
+import uuid
+import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    ContextTypes, filters, CallbackQueryHandler
+    ApplicationBuilder,
+    ContextTypes,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    filters,
 )
-import os
 from app.config.settings import settings
 
-# ----------------------
-# Configuration
-# ----------------------
-API_URL = "http://127.0.0.1:8080/ask"  
+# --- CONFIGURATION ---
+# Telegram Bot Token loaded from application settings
+TELEGRAM_TOKEN = settings.TELEGRAM_BOT_TOKEN
 
-# ----------------------
-# State Storage
-# ----------------------
-user_states = {}
+# Backend API endpoint (adjust if backend is not running locally)
+API_URL = "http://localhost:8000/chat"
 
+# --- LOGGING SETUP ---
+# Configure basic logging format and level
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
 
-# ----------------------
-# Normalize Question
-# ----------------------
-def normalize_question(question: str, state: dict) -> str:
+# --- HELPER FUNCTIONS ---
+
+async def call_backend_api(thread_id: str, question: str = None, image_b64: str = None):
     """
-    Handle vague references such as 'that book', 'this book', 'the previous one'
-    by replacing them with the title of the current_book.
-    """
-    if not question:
-        return question
-
-    q_lower = question.lower()
-    current_book = state.get("current_book", {})
-
-    if current_book and any(kw in q_lower for kw in ["that book", "this book", "the previous one"]):
-        title = current_book.get("title")
-        if title:
-            question = question.replace("that book", title)
-            question = question.replace("this book", title)
-            question = question.replace("the previous one", title)
-    return question
-
-
-# ----------------------
-# API Communication
-# ----------------------
-def call_api(question: str = None, image_path: str = None) -> dict:
-    """
-    Call the FastAPI endpoint to get the response.
+    Send a request to the FastAPI backend.
+    Supports text-based questions and optional image input (Base64).
     """
     payload = {
+        "thread_id": thread_id,
         "question": question,
-        "image_path": image_path
+        "image_base64": image_b64
     }
+    
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        try:
+            response = await client.post(API_URL, json=payload)
+            response.raise_for_status()
+            return response.json()
+        except httpx.RequestError as exc:
+            # Network-level error (connection, timeout, DNS, etc.)
+            logger.error(f"An error occurred while requesting {exc.request.url!r}.")
+            return None
+        except httpx.HTTPStatusError as exc:
+            # Backend returned a non-2xx HTTP response
+            logger.error(
+                f"Error response {exc.response.status_code} "
+                f"while requesting {exc.request.url!r}."
+            )
+            return None
 
-    try:
-        response = requests.post(API_URL, json=payload, timeout=60)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        print(f"❌ API request failed: {str(e)}")
-        return {"answer": "❌ Sorry, I couldn't process your request right now. Please try again later."}
-    except Exception as e:
-        print(f"❌ Unexpected error during API call: {str(e)}")
-        return {"answer": "❌ An unexpected error occurred."}
-
-
-# ----------------------
-# Pipeline Replacement
-# ----------------------
-def run_pipeline(user_id, user_input=None, question=None):
+def get_reset_keyboard():
     """
-    Replace the local pipeline with an API call to FastAPI.
+    Create an inline keyboard with a single 'Reset' button.
+    Used to reset the conversation session.
     """
-    last_state = user_states.get(user_id, {})
-    # Normalize question if needed
-    if question:
-        question = normalize_question(question, last_state)
-
-    # Call API
-    result = call_api(question=question, image_path=user_input)
-
-    answer = result.get("answer", "❌ No answer available.")
-    metadata = result.get("metadata", {})
-
-    # Update user state with current book if available in metadata
-    current_book = metadata.get("current_book", last_state.get("current_book", {}))
-
-    state = {
-        "current_book": current_book,
-        "answer": answer,
-        "metadata": metadata
-    }
-
-    user_states[user_id] = state
-    return answer
-
-
-# ----------------------
-# Utility: Keyboard Menu
-# ----------------------
-def get_start_menu():
     keyboard = [
-        [
-            InlineKeyboardButton("📖 Upload Cover", callback_data="upload"),
-            InlineKeyboardButton("❓ Ask Directly", callback_data="ask")
-        ],
-        [InlineKeyboardButton("🔴 Stop/Reset", callback_data="reset")]
+        [InlineKeyboardButton("Reset", callback_data='reset_session')]
     ]
     return InlineKeyboardMarkup(keyboard)
 
+# --- HANDLERS ---
 
-def get_chat_menu():
-    keyboard = [[InlineKeyboardButton("🔴 Stop/Reset", callback_data="reset")]]
-    return InlineKeyboardMarkup(keyboard)
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Handle the /start command.
+    Initializes a new conversation session and shows a welcome message.
+    """
+    # Generate a new thread_id for a fresh session
+    new_thread_id = str(uuid.uuid4())
+    context.user_data['thread_id'] = new_thread_id
+    
+    # Initial instruction message for the user
+    welcome_text = "You can either ask question or upload a cover book"
+    await update.message.reply_text(welcome_text)
 
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Handle incoming text messages from the user.
+    Sends the text to the backend and returns the response.
+    """
+    user_text = update.message.text
+    
+    # Retrieve existing thread_id or create a new one
+    thread_id = context.user_data.get('thread_id')
+    if not thread_id:
+        thread_id = str(uuid.uuid4())
+        context.user_data['thread_id'] = thread_id
 
-# ----------------------
-# Handlers
-# ----------------------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Hello 👋! You can send a direct question about a book, "
-        "or upload a book cover to get started.",
-        reply_markup=get_start_menu()
+    # Show 'typing...' indicator while processing
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id,
+        action='typing'
     )
 
-
-async def reset_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Reset via command /reset"""
-    user_id = update.message.from_user.id
-    if user_id in user_states:
-        del user_states[user_id]
-    await update.message.reply_text(
-        "✅ Session has been reset. Start again with /start.",
-        reply_markup=get_start_menu()
+    # Call backend API with user question
+    response = await call_backend_api(
+        thread_id=thread_id,
+        question=user_text
     )
 
-
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.message.from_user.id
-    question = update.message.text
-    answer = run_pipeline(user_id, question=question)
-    await update.message.reply_text(answer, reply_markup=get_chat_menu())
-
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.message.from_user.id
-    photo = update.message.photo[-1]  # Ambil foto dengan resolusi tertinggi
-    file = await photo.get_file()
-    file_path = f"temp_{user_id}.jpg"  # Simpan langsung di root, seperti kode asli
-    await file.download_to_drive(file_path)
-
-    answer = run_pipeline(user_id, user_input=file_path)
-    await update.message.reply_text(answer, reply_markup=get_chat_menu())
-
-    # Hapus file setelah dikirim ke API
-    if os.path.exists(file_path):
-        os.remove(file_path)
-
-
-# ----------------------
-# Callback for Menu
-# ----------------------
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    user_id = query.from_user.id
-    await query.answer()
-
-    if query.data == "reset":
-        if user_id in user_states:
-            del user_states[user_id]
-        await query.message.reply_text(
-            "✅ Session has been reset. Start again with /start.",
-            reply_markup=get_start_menu()
+    if response and response.get("answer"):
+        # Reply with backend answer and reset button
+        await update.message.reply_text(
+            response["answer"],
+            reply_markup=get_reset_keyboard()
+        )
+    else:
+        # Fallback message if backend is unreachable
+        await update.message.reply_text(
+            "Sorry, I'm having trouble connecting to the library server."
         )
 
-    elif query.data == "upload":
-        await query.message.reply_text("📸 Please upload a book cover now.", reply_markup=get_chat_menu())
+async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Handle photo uploads (book cover images).
+    The image is encoded to Base64 and sent to the backend.
+    """
+    # 1. Get the highest resolution photo
+    photo_file = await update.message.photo[-1].get_file()
+    
+    # 2. Download image and encode it as Base64
+    image_byte_array = await photo_file.download_as_bytearray()
+    image_b64 = base64.b64encode(image_byte_array).decode('utf-8')
+    
+    # 3. Retrieve or create a thread_id
+    thread_id = context.user_data.get('thread_id')
+    if not thread_id:
+        thread_id = str(uuid.uuid4())
+        context.user_data['thread_id'] = thread_id
+        
+    # Show typing indicator
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id,
+        action='typing'
+    )
 
-    elif query.data == "ask":
-        await query.message.reply_text("❓ Type your question directly about the book.", reply_markup=get_chat_menu())
+    # 4. Use caption as optional question
+    caption_text = update.message.caption  
+    if not caption_text:
+        caption_text = "What book is this?"
 
+    # Call backend API with image and question
+    response = await call_backend_api(
+        thread_id=thread_id, 
+        question=caption_text,  
+        image_b64=image_b64
+    )
 
-# ----------------------
-# Main
-# ----------------------
-def main():
-    # Ganti TOKEN dengan token bot Telegram Anda
-    TOKEN = settings.TELEGRAM_BOT_TOKEN
+    if response and response.get("answer"):
+        answer = response["answer"]
 
-    if not TOKEN:
-        raise ValueError("❌ TELEGRAM_BOT_TOKEN has not been set in the environment variable")
+        # Ensure answer is a string before sending
+        if not isinstance(answer, str):
+            answer = str(answer)
 
-    app = Application.builder().token(TOKEN).build()
+        await update.message.reply_text(
+            answer,
+            reply_markup=get_reset_keyboard()
+        )
+    else:
+        await update.message.reply_text(
+            "Sorry, I couldn't process that image."
+        )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("reset", reset_user))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
-    app.add_handler(CallbackQueryHandler(button_handler))
+async def reset_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Handle 'Reset' button click.
+    Clears the session memory and restarts the conversation flow.
+    """
+    query = update.callback_query
+    await query.answer()  # Remove loading state on the button
 
-    print("🤖 Bot is running...")
+    # Clear existing thread_id (reset session memory)
+    context.user_data['thread_id'] = None
+
+    # Send closing message
+    goodbye_text = (
+        "Since you already click \"reset\", "
+        "that mean our conversation is done, thank you for entering our library"
+    )
+    await query.message.reply_text(goodbye_text)
+
+    # Send welcome message again
+    restart_text = "Hi, welcome to our library, click\n/start for help"
+    await query.message.reply_text(restart_text)
+
+# --- MAIN APPLICATION ---
+
+if __name__ == '__main__':
+    # Ensure Telegram token is properly set
+    if TELEGRAM_TOKEN == "GANTI_DENGAN_TOKEN_BOT_KAMU_DARI_BOTFATHER":
+        print("Error: Please set your TELEGRAM_TOKEN.")
+        exit()
+
+    # Build Telegram application
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+
+    # Register handlers
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CallbackQueryHandler(reset_button_callback, pattern='reset_session'))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_text_message))
+
+    print("Bot is running...")
     app.run_polling()
-
-
-if __name__ == "__main__":
-    main()

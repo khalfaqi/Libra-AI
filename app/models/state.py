@@ -1,34 +1,21 @@
-#state.py
-from typing import Optional, Dict, Any
+from typing import List, Optional, Literal, Annotated
 from pydantic import BaseModel, Field
 
-# === Input (e.g: Telegram, API) ===
-class ChatRequest(BaseModel):
-    question: Optional[str] = Field(None, description="User Question")
-    image_path: Optional[str] = Field(None, description="Path file ")
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
 
-# === Output ===
-class ChatResponse(BaseModel):
-    answer: str
-    metadata: Dict[str, Any] = Field(default_factory=dict)
-
-# === Internal State for graph workflow ===
 class BookState(BaseModel):
-    # Input
-    question: Optional[str] = None
-    image_path: Optional[str] = None  
-
-    # Output OCR
-    ocr_text: str = ""
     
-    # Output from Correction
-    corrected: Dict[str, str] = {"title": "", "author": "Unknown"} # Make sure dictionary
+    messages: Annotated[List[BaseMessage], add_messages] = Field(default_factory=list)
+    image_path: Optional[str] = None
 
-    # Output from Routing
-    query_classification: str = ""
+    ocr_text: Optional[str] = ""
 
-    # Output from Search
-    current_book: Optional[Dict[str, Any]] = None # metadata book from vectordb
-    
-    # Output from Answer
-    answer: str = ""
+    next_step: Optional[Literal["recommendation_node", "general_node", "specific_node"]] = None
+
+    answer: Optional[str] = None
+
+    class Config:
+        extra = "ignore"
+
+

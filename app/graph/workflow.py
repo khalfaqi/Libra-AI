@@ -1,40 +1,55 @@
-from langgraph.graph import StateGraph, END
+from langgraph.graph import StateGraph, END, START
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from app.models.state import BookState
-from app.nodes.ocr_nodes import ocr_node
-from app.nodes.correction_node import correction_node
-from app.nodes.search_node import search_node
-from app.nodes.chat_node import chat_node
-from app.nodes.ask_direct_node import ask_direct_node
+from typing import Optional
+
+# Import nodes
+from app.nodes.input_node import input_node
+from app.nodes.recommendation_node import recommendation_node
+from app.nodes.specific_node import specific_node
+from app.nodes.routing_node import router_node
+from app.nodes.fusion_node import fusion_node
+from app.nodes.general_node import general_node
+from langgraph.checkpoint.memory import InMemorySaver
+import app.utils.logging as logging
+
+
+logger = logging.get_logger(__name__)
+
 
 def build_graph():
-    workflow = StateGraph(BookState)
+    def route_decision(state: BookState) -> str:
+        return state.next_step or "general_node" 
 
-    workflow.add_node("ocr", ocr_node)
-    workflow.add_node("correct", correction_node)
-    workflow.add_node("search", search_node)
-    workflow.add_node("chat", chat_node)
-    workflow.add_node("ask_directly", ask_direct_node)
+    graph = StateGraph(BookState)
 
-    def choose_entry(state: BookState):
-        if state.question:  # Asumsikan Anda ingin mengecek apakah ada pertanyaan
-            return "ask_directly"
-        elif state.image_path:  # Asumsikan Anda ingin mengecek apakah ada gambar
-            return "ocr"
-        else:
-            raise ValueError("No valid input")
+    # add nodes
+    graph.add_node("input_node", input_node)
+    graph.add_node("fusion_node", fusion_node)
+    graph.add_node("router_node", router_node)
+    graph.add_node("general_node", general_node)
+    graph.add_node("specific_node", specific_node)
+    graph.add_node("recommendation_node", recommendation_node)
 
-    workflow.set_conditional_entry_point(
-        choose_entry,
+    # add edges
+    graph.add_edge(START, "input_node")
+    graph.add_edge("input_node", "fusion_node")
+    graph.add_edge("fusion_node", "router_node")
+
+    graph.add_conditional_edges(
+        "router_node",
+        route_decision,
         {
-            "ocr": "ocr",
-            "ask_directly": "ask_directly",
+            "general_node": "general_node",
+            "specific_node": "specific_node",
+            "recommendation_node": "recommendation_node",
         }
     )
 
-    workflow.add_edge("ocr", "correct") # if uplaod book cover
-    workflow.add_edge("correct", "search")
-    workflow.add_edge("ask_directly", "search") # if ask directly
-    workflow.add_edge("search", "chat")
-    workflow.add_edge("chat", END)
+    graph.add_edge("general_node", END)
+    graph.add_edge("specific_node", END)
+    graph.add_edge("recommendation_node", END)
 
-    return workflow.compile()
+    memory = InMemorySaver()
+    return graph.compile(checkpointer=memory)

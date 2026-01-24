@@ -34,3 +34,5 @@ typing-extensions==4.12.2
 python-multipart==0.0.18
 python-telegram-bot==22.5
 Pillow==9.5.0
+uuid==1.30.0
+langchain-groq==0.0.6

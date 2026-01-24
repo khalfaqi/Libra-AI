@@ -1,25 +1,28 @@
-from typing import List
-from sentence_transformers import SentenceTransformer
 from app.config.settings import settings
-from app.utils.logging import get_logger
-
-logger = get_logger(__name__)
+from sentence_transformers import SentenceTransformer
+from typing import List
 
 class EmbeddingService:
     def __init__(self):
-        self.model_name = settings.EMBEDDING_MODEL
-        self._model = None
+        # Load sentence-transformer model (pooling already included)
+        self.model = SentenceTransformer(settings.EMBEDDING_MODEL)
 
-    @property
-    def model(self):
-        if self._model is None:
-            self._model = SentenceTransformer(self.model_name)
-        return self._model
+    async def embed_query(self, text: str) -> List[float]:
+        """
+        Generate a sentence embedding for a single input text.
 
-    def encode(self, texts: List[str]):
-        return self.model.encode(texts, normalize_embeddings=True)
+        Args:
+            text (str): Input text to be embedded.
 
-# Singleton instance
+        Returns:
+            List[float]: Sentence-level embedding vector.
+        """
+        embedding = self.model.encode(
+            text,
+            normalize_embeddings=True  # recommended for cosine similarity
+        )
+        return embedding.tolist()
+
 _embedding_service = None
 
 def get_embedding_service() -> EmbeddingService:
